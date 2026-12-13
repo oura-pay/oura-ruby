@@ -6,30 +6,27 @@ require 'uri'
 require 'securerandom'
 require_relative 'errors'
 
-module Oura
-  DEFAULT_BASE_URL = 'https://api.oura.com'
+module OuraPayment
+  DEFAULT_BASE_URL = 'https://api.ourapayment.com'
   VERSION = '0.1.0'
 
   class Client
-    attr_reader :payments
+    attr_reader :payments, :refunds
 
     def initialize(api_key, base_url: nil, timeout: 30, max_retries: 2)
-      raise Oura::Error.new('VALIDATION_ERROR', 'An Oura API key is required', 0) if api_key.nil? || api_key.empty?
+      raise OuraPayment::Error.new('VALIDATION_ERROR', 'An API key (sk_test_... or sk_live_...) is required', 0) if api_key.nil? || api_key.empty?
 
       @api_key = api_key
       base = (base_url || DEFAULT_BASE_URL).chomp('/')
       unless base.start_with?('https://', 'http://localhost', 'http://127.0.0.1')
-        raise Oura::Error.new('VALIDATION_ERROR', 'base_url must use https (localhost may use http)', 0)
+        raise OuraPayment::Error.new('VALIDATION_ERROR', 'base_url must use https (localhost may use http)', 0)
       end
 
       @base_url = base
       @timeout = timeout
       @max_retries = max_retries
       @payments = Payments.new(self)
-    end
-
-    def balance
-      request('GET', '/v1/merchants/me/balance')
+      @refunds = Refunds.new(self)
     end
 
     def request(method, path, query: nil, body: nil, idempotency_key: nil)
@@ -38,32 +35,38 @@ module Oura
 
       req = build_request(method, uri, body, idempotency_key)
 
+      # Retrying is safe only when the server can tell a retry from a new request.
+      retryable = method == 'GET' || !idempotency_key.nil?
       last_err = nil
       (0..@max_retries).each do |attempt|
         begin
           response = perform(uri, req)
           status = response.code.to_i
-          parsed = response.body.to_s.empty? ? {} : JSON.parse(response.body)
+          parsed = begin
+            response.body.to_s.empty? ? {} : JSON.parse(response.body)
+          rescue JSON::ParserError
+            {}
+          end
 
           return parsed if status.between?(200, 299)
 
-          err = to_error(status, parsed)
-          if (status == 429 || status >= 500) && attempt < @max_retries
+          err = to_error(status, parsed, response['x-request-id'])
+          if retryable && (status == 429 || status >= 500) && attempt < @max_retries
             last_err = err
             sleep(backoff(attempt))
             next
           end
           raise err
-        rescue Oura::Error
+        rescue OuraPayment::Error
           raise
         rescue StandardError => e
-          last_err = Oura::Error.new('CONNECTION_ERROR', e.message, 0)
-          raise last_err unless attempt < @max_retries
+          last_err = OuraPayment::Error.new('CONNECTION_ERROR', e.message, 0)
+          raise last_err unless retryable && attempt < @max_retries
 
           sleep(backoff(attempt))
         end
       end
-      raise(last_err || Oura::Error.new('CONNECTION_ERROR', 'Request failed', 0))
+      raise(last_err || OuraPayment::Error.new('CONNECTION_ERROR', 'Request failed', 0))
     end
 
     private
@@ -73,7 +76,7 @@ module Oura
       req = klass.new(uri)
       req['Authorization'] = "Bearer #{@api_key}"
       req['Accept'] = 'application/json'
-      req['User-Agent'] = "oura-ruby/#{VERSION}"
+      req['User-Agent'] = "ourapayment-ruby/#{VERSION}"
       req['Idempotency-Key'] = idempotency_key if idempotency_key
       if body
         req['Content-Type'] = 'application/json'
@@ -91,13 +94,21 @@ module Oura
       http.request(req)
     end
 
-    def to_error(status, parsed)
+    def to_error(status, parsed, request_id)
       err = parsed.is_a?(Hash) ? (parsed['error'] || {}) : {}
-      Oura::Error.new(err['code'] || 'INTERNAL', err['message'] || "HTTP #{status}", status, err['details'])
+      OuraPayment::Error.new(err['code'] || 'INTERNAL', err['message'] || "HTTP #{status}", status, err['details'], request_id)
     end
 
     def backoff(attempt)
-      [1.0 * (2**attempt), 4.0].min
+      [1.0 * (2**attempt), 4.0].min * Client.backoff_scale
+    end
+
+    class << self
+      attr_writer :backoff_scale
+
+      def backoff_scale
+        @backoff_scale || 1 # tests set 0
+      end
     end
   end
 
@@ -106,7 +117,10 @@ module Oura
       @client = client
     end
 
-    # Create a payment. Auto-generates a UUID Idempotency-Key if omitted.
+    # Create a payment, then send the customer to its checkout_url.
+    # params: amount (paisa), methods (esewa, khalti, fonepay) and optional currency, reference,
+    # description, metadata, return_url, expires_in. A random Idempotency-Key is generated if you
+    # don't pass one (e.g. your order ID).
     def create(params, idempotency_key: nil)
       @client.request('POST', '/v1/payments', body: params, idempotency_key: idempotency_key || SecureRandom.uuid)
     end
@@ -115,6 +129,7 @@ module Oura
       @client.request('GET', "/v1/payments/#{URI.encode_www_form_component(id)}")
     end
 
+    # One page: { 'data' => [...], 'has_more' => bool }. Pass the last ID as starting_after.
     def list(limit: nil, starting_after: nil)
       query = {}
       query[:limit] = limit unless limit.nil?
@@ -122,8 +137,27 @@ module Oura
       @client.request('GET', '/v1/payments', query: query)
     end
 
+    # Cancel a payment that is not paid yet (status created or pending).
     def cancel(id)
       @client.request('POST', "/v1/payments/#{URI.encode_www_form_component(id)}/cancel")
+    end
+  end
+
+  class Refunds
+    def initialize(client)
+      @client = client
+    end
+
+    # Refund part or all of a succeeded payment (amount in paisa).
+    def create(payment_id, amount:, reason: nil, idempotency_key: nil)
+      body = { amount: amount }
+      body[:reason] = reason unless reason.nil?
+      @client.request('POST', "/v1/payments/#{URI.encode_www_form_component(payment_id)}/refunds",
+                      body: body, idempotency_key: idempotency_key || SecureRandom.uuid)
+    end
+
+    def list(payment_id)
+      @client.request('GET', "/v1/payments/#{URI.encode_www_form_component(payment_id)}/refunds")
     end
   end
 end
