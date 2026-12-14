@@ -4,7 +4,7 @@ require 'openssl'
 require 'json'
 require_relative 'errors'
 
-module Oura
+module OuraPayment
   module Webhooks
     DEFAULT_TOLERANCE_SECONDS = 300
 
@@ -18,33 +18,42 @@ module Oura
       return false if signature_header.nil? || signature_header.empty?
       return false if secret.nil? || secret.empty?
 
-      parts = parse_header(signature_header)
-      timestamp = Integer(parts['t'], exception: false)
-      presented = parts['v1'].to_s
-      return false if timestamp.nil? || timestamp.zero? || presented.empty?
+      raw_timestamp, signatures = parse_header(signature_header)
+      timestamp = Integer(raw_timestamp.to_s, exception: false)
+      return false if timestamp.nil? || timestamp.zero? || signatures.empty?
 
       return false if (Time.now.to_i - timestamp).abs > tolerance_seconds
 
       expected = OpenSSL::HMAC.hexdigest('SHA256', secret, "#{timestamp}.#{payload}")
-      secure_compare(expected, presented)
+      signatures.any? { |sig| secure_compare(expected, sig) }
     end
 
-    # Verify and parse a webhook. Raises Oura::Error on failure.
+    # Verify and parse a webhook. Raises OuraPayment::Error on failure.
     def construct_event(payload, signature_header, secret, tolerance_seconds = DEFAULT_TOLERANCE_SECONDS)
       unless verify(payload, signature_header, secret, tolerance_seconds)
-        raise Oura::Error.new('INVALID_SIGNATURE', 'Webhook signature verification failed', 400)
+        raise OuraPayment::Error.new('INVALID_SIGNATURE', 'Webhook signature verification failed', 400)
       end
 
       JSON.parse(payload)
     end
 
+    # `t=<unix>,v1=<hex>[,v1=<hex>...]`: one v1 per secret while a secret is being rotated.
     def parse_header(header)
-      parts = {}
+      timestamp = nil
+      signatures = []
       header.split(',').each do |segment|
         key, value = segment.split('=', 2)
-        parts[key.strip] = value.strip if key && value
+        next unless key && value
+
+        key = key.strip
+        value = value.strip
+        if key == 't'
+          timestamp = value
+        elsif key == 'v1' && !value.empty?
+          signatures << value
+        end
       end
-      parts
+      [timestamp, signatures]
     end
 
     # Constant-time string comparison (classic Rack implementation).

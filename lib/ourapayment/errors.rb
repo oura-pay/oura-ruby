@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-module Oura
+module OuraPayment
   # Raised for every non-2xx API response and transport failure.
   class Error < StandardError
     attr_reader :code, :status, :details, :request_id
